@@ -1,0 +1,127 @@
+import os
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from scipy.io import loadmat
+from torch.utils.data import Dataset, DataLoader, random_split
+
+# -------------------------------------------
+# 1. Custom Dataset
+# -------------------------------------------
+
+class WifiCSIDataset(Dataset):
+    def __init__(self, root_dir):
+        self.samples = []  # (CSI_file_path, GT_index, GT_file_path)
+
+        for E in os.listdir(root_dir):
+            E_path = os.path.join(root_dir, E)
+            if not os.path.isdir(E_path): continue
+
+            for S in os.listdir(E_path):
+                S_path = os.path.join(E_path, S)
+                if not os.path.isdir(S_path): continue
+
+                for A in os.listdir(S_path):
+                    A_path = os.path.join(S_path, A)
+                    if not os.path.isdir(A_path): continue
+
+                    csi_dir = os.path.join(A_path, "wifi-csi")
+                    gt_path = os.path.join(A_path, "ground_truth.npy")
+
+                    if not os.path.exists(csi_dir) or not os.path.exists(gt_path):
+                        continue
+
+                    gt = np.load(gt_path)   # shape: (297, 17, 3)
+
+                    frame_files = sorted(os.listdir(csi_dir))
+                    for i, file in enumerate(frame_files):
+                        if file.endswith(".mat"):
+                            csi_path = os.path.join(csi_dir, file)
+                            self.samples.append((csi_path, i, gt_path))
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        csi_path, gt_index, gt_path = self.samples[idx]
+
+        mat_data = loadmat(csi_path)
+        # mat 파일 내부 key 이름이 필요함 (예: "csi"), 예시는 아래처럼 사용
+        csi = mat_data[list(mat_data.keys())[-1]]  # 마지막 entry를 데이터로 가정
+        csi = torch.tensor(csi, dtype=torch.float32)  # shape: (3,112,10)
+
+        gt_all = np.load(gt_path)  # (297,17,3)
+        gt = torch.tensor(gt_all[gt_index], dtype=torch.float32)  # (17,3)
+
+        gt = gt.reshape(-1)  # (51)
+
+        return csi, gt
+
+
+# -------------------------------------------
+# 2. Simple CNN Model
+# -------------------------------------------
+
+class SimpleCNN(nn.Module):
+    def __init__(self):
+        super(SimpleCNN, self).__init__()
+
+        self.conv1 = nn.Conv2d(3, 16, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv2d(16, 32, kernel_size=3, padding=1)
+        self.pool = nn.MaxPool2d(2, 2)
+
+        self.fc1 = nn.Linear(32 * 28 * 5, 128)
+        self.fc2 = nn.Linear(128, 51)  # 17 × 3 = 51 landmarks
+
+    def forward(self, x):
+        x = torch.relu(self.conv1(x))  # (3,112,10)
+        x = self.pool(torch.relu(self.conv2(x)))  # → (32,56,5)
+        x = x.reshape(x.size(0), -1)
+        x = torch.relu(self.fc1(x))
+        x = self.fc2(x)
+        return x
+
+
+# -------------------------------------------
+# 3. Training
+# -------------------------------------------
+
+def train_model(root_dir="./Dataset", lr=0.001, batch_size=32, epochs=20):
+
+    dataset = WifiCSIDataset(root_dir)
+
+    # 7:3 Train/Test split
+    train_size = int(len(dataset) * 0.7)
+    test_size = len(dataset) - train_size
+    train_set, test_set = random_split(dataset, [train_size, test_size])
+
+    train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True)
+    test_loader = DataLoader(test_set, batch_size=batch_size, shuffle=False)
+
+    model = SimpleCNN().cuda()
+    criterion = nn.MSELoss()
+    optimizer = optim.Adam(model.parameters(), lr=lr)
+
+    for epoch in range(epochs):
+        model.train()
+        total_loss = 0
+
+        for csi, gt in train_loader:
+            csi, gt = csi.cuda(), gt.cuda()
+
+            optimizer.zero_grad()
+            output = model(csi)
+            loss = criterion(output, gt)
+            loss.backward()
+            optimizer.step()
+
+            total_loss += loss.item()
+
+        print(f"Epoch [{epoch+1}/{epochs}]  Loss: {total_loss/len(train_loader):.4f}")
+
+    print("Training Finished!")
+
+
+if __name__ == "__main__":
+    train_model()
